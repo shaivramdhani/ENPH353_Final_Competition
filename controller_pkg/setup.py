@@ -24,8 +24,9 @@ setup(
     },
     entry_points={
         'console_scripts': [
-           'my_controller = controller_pkg.my_controller:main',
-           'road_follower = controller_pkg.road_follower:main',
+           'my_controller = controller_pkg.navigation_node:main',
+           'road_follower = controller_pkg.navigation_node:main',
+           'capture_frames = controller_pkg.capture_frames:main',
         ],
     },
 )
