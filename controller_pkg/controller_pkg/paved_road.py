@@ -15,6 +15,7 @@ class RoadEstimate:
     heading: float = 0.0
     curvature: float = 0.0
     pixels: tuple = ()
+    near_heading: float = 0.0
 
 
 class RoadDetector:
@@ -24,6 +25,9 @@ class RoadDetector:
         self.config = config
         self.kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE, (config.morphology_size, config.morphology_size)
+        )
+        self.marking_kernel = cv2.getStructuringElement(
+            cv2.MORPH_RECT, (1, config.marking_gap_size)
         )
 
     def detect(self, image, stamp):
@@ -36,6 +40,9 @@ class RoadDetector:
         mask = cv2.inRange(hsv, (0, 0, cfg.value_min), (179, cfg.saturation_max, cfg.value_max))
         mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.kernel)
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.kernel)
+        # Join pavement above and below thin transverse markings.
+        # A one-column kernel avoids joining adjacent patches across the road.
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, self.marking_kernel)
         count, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
         rows = np.linspace(round(cfg.sample_bottom * (height - 1)) - top, 0,
                            cfg.sample_rows).round().astype(int)
@@ -48,7 +55,7 @@ class RoadDetector:
                 continue
             component = labels == label
             # Require near-field support and prefer connected rows over sheer area.
-            if not component[rows[:3]].any():
+            if not component[rows[:max(3, len(rows) // 4)]].any():
                 continue
             estimate = self._estimate(component, rows, top, width, height, stamp)
             if estimate.pixels:
@@ -69,8 +76,7 @@ class RoadDetector:
         clipped_rows = []
         focal = width / (2 * math.tan(math.radians(cfg.horizontal_fov_deg) / 2))
         last_center = (width - 1) / 2
-        first_index = None
-        for index, row in enumerate(rows):
+        for row in rows:
             # A connected region can intersect one row in several separate runs.
             edges = np.flatnonzero(np.diff(np.r_[False, component[row], False]))
             if len(edges) == 2 and edges[0] == 0 and edges[1] == width:
@@ -100,9 +106,7 @@ class RoadDetector:
                 )
                 pixels.append((last_center, int(row + top)))
                 quality.append(support)
-                if first_index is None:
-                    first_index = index
-        if len(pixels) < 4 or first_index > len(rows) // 2:
+        if len(pixels) < 3:
             return RoadEstimate(stamp)
 
         u, v = np.asarray(pixels).T
@@ -110,28 +114,47 @@ class RoadDetector:
         left = ((width - 1) / 2 - u) * forward / focal
         quality = np.asarray(quality)
         weights = np.sqrt(quality * forward[0] / forward)
-        fit = np.polynomial.Polynomial.fit(forward, left, 2, w=weights)
+        fit = self._fit(forward, left, weights)
         residuals = abs(left - fit(forward))
         inliers = residuals <= cfg.fit_residual_m
-        if np.count_nonzero(inliers) < 4:
+        if np.count_nonzero(inliers) < 3:
             return RoadEstimate(stamp)
         if not inliers.all():
             forward, left, weights = forward[inliers], left[inliers], weights[inliers]
             quality = quality[inliers]
             pixels = [pixel for pixel, keep in zip(pixels, inliers) if keep]
-            fit = np.polynomial.Polynomial.fit(forward, left, 2, w=weights)
+            fit = self._fit(forward, left, weights)
+        # A close bend can fill the foreground with pavement. Use the farther
+        # visible edges only if the same component also fills the near view.
+        if pixels[0][1] < rows[len(rows) // 2] + top and sum(
+            row > pixels[0][1] for row in clipped_rows
+        ) < 2:
+            return RoadEstimate(stamp)
         near, far = forward[0], forward[-1]
         lookahead = near + min(0.14, 0.35 * (far - near))
         near_bearing = float(np.average(np.arctan2(left[:3], forward[:3]), weights=weights[:3]))
+        # Fit a local tangent independently of the distant bend. Always include
+        # the closest three points, including when foreground rows are clipped.
+        local_count = max(3, int(np.count_nonzero(forward <= near + 0.12)))
+        local_fit = np.polynomial.Polynomial.fit(
+            forward[:local_count], left[:local_count], 1, w=weights[:local_count]
+        )
+        near_heading = math.atan(float(local_fit.deriv()(near)))
         slope = float(fit.deriv()(lookahead))
         residual = float(np.sqrt(np.mean((left - fit(forward)) ** 2)))
         # Full-width foreground supports continuity after visible edges establish a fit.
         foreground_support = sum(row > pixels[-1][1] for row in clipped_rows)
         coverage = (float(quality.sum()) + 0.55 * foreground_support) / len(rows)
         span = min(1.0, (far - near) / 0.25)
-        confidence = coverage * span * math.exp(-residual / cfg.fit_residual_m)
+        confidence = coverage * (0.6 + 0.4 * span) * math.exp(-residual / cfg.fit_residual_m)
         return RoadEstimate(
             stamp, confidence, near_bearing,
             math.atan(slope), float(fit.deriv(2)(lookahead)) / (1 + slope ** 2) ** 1.5,
-            tuple(pixels),
+            tuple(pixels), near_heading,
         )
+
+    @staticmethod
+    def _fit(forward, left, weights):
+        # On a short visible segment the tangent is observable and curvature is weak.
+        degree = 2 if len(forward) >= 5 and forward[-1] - forward[0] >= 0.18 else 1
+        return np.polynomial.Polynomial.fit(forward, left, degree, w=weights)

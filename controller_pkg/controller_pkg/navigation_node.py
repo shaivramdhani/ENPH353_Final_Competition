@@ -40,6 +40,8 @@ class NavigationNode(Node):
         self.motion_cfg = self.read_config('motion', MotionConfig)
         self.cfg = self.read_config('mission', MissionConfig)
         self.validate_config()
+        # Camera frames are processed individually in a single ROS executor.
+        cv2.setNumThreads(1)
         self.detector = RoadDetector(self.perception_cfg)
         self.motion = MotionController(self.motion_cfg)
         self.mission = Mission(self.cfg)
@@ -88,6 +90,7 @@ class NavigationNode(Node):
             p.image_width >= 64 and 0.5 < p.roi_top < p.sample_bottom < 1
             and 4 <= p.sample_rows <= 20 and p.morphology_size > 0
             and p.morphology_size % 2 == 1 and 0 <= p.saturation_max <= 255
+            and 0 < p.marking_gap_size <= 31 and p.marking_gap_size % 2 == 1
             and 0 <= p.value_min < p.value_max <= 255
             and 0 < p.min_component_fraction < 1
             and 0 < p.min_row_width < p.max_row_width <= 1
@@ -97,13 +100,20 @@ class NavigationNode(Node):
             raise ValueError('Invalid perception parameters')
         if not (
             0 <= m.min_speed <= m.max_speed and 0 < m.recovery_yaw_rate <= m.max_yaw_rate
+            and 0 < m.rejoin_speed <= m.max_speed
+            and m.centering_weight > 0 and 0 <= m.preview_weight <= 1
             and min(m.linear_accel, m.linear_decel, m.angular_accel, m.derivative_tau) > 0
             and min(m.kp, m.kd, m.heading_weight, m.steering_slowdown,
                     m.curvature_slowdown, m.curvature_feedforward) >= 0
         ):
             raise ValueError('Invalid motion parameters')
         if not (
-            0 < c.duration <= 240 and 0 < c.tracking_confidence <= c.acquire_confidence <= 1
+            0 < c.duration <= 240
+            and 0 < c.tracking_confidence <= c.reacquire_confidence <= c.acquire_confidence <= 1
+            and 0 < c.recovery_first_sweep < c.recovery_duration
+            and 3 <= c.reacquire_min_rows <= p.sample_rows
+            and 0 <= c.weak_frame_grace <= c.loss_delay
+            and 0 < c.rejoin_duration < c.recovery_duration
             and c.acquire_frames >= 1 and c.loss_delay >= 0 and c.debug_hz >= 0
             and min(c.camera_timeout, c.wall_timeout, c.recovery_duration, c.control_hz) > 0
             and c.team_id.strip() and ',' not in c.team_id + c.password
@@ -147,11 +157,18 @@ class NavigationNode(Node):
             decision = self.mission.update(now, road, fresh, scorer_ready, error)
         self.last_tick = now
 
-        if decision.state is State.FOLLOW_ROAD:
+        if decision.cautious:
+            self.motion.reset_feedback()
+            previous = self.motion.command
+            target = Motion(min(previous.speed, self.motion_cfg.rejoin_speed), previous.yaw_rate)
+        elif decision.state in (State.FOLLOW_ROAD, State.REJOIN_ROAD):
             target = self.motion.follow(self.road)
+            if (decision.state is State.REJOIN_ROAD
+                    or len(self.road.pixels) < self.cfg.reacquire_min_rows):
+                target = Motion(min(target.speed, self.motion_cfg.rejoin_speed), target.yaw_rate)
         elif decision.state is State.RECOVER:
             self.motion.reset_feedback()
-            target = self.motion.recovery(self.mission.recovery_direction)
+            target = self.motion.recovery(decision.search_direction)
         else:
             # Safety holds bypass the ramp to send a zero target immediately.
             self.motion.reset()
@@ -163,7 +180,13 @@ class NavigationNode(Node):
         if decision.score_event == -1:
             self.publish_score(-1)
         if decision.state is not previous_state:
-            self.get_logger().info(f'{decision.state.name} {decision.reason}'.rstrip())
+            detail = decision.reason
+            if decision.state in (
+                State.FOLLOW_ROAD, State.ROAD_LOST, State.RECOVER,
+                State.REACQUIRE, State.REJOIN_ROAD,
+            ):
+                detail = f'confidence={self.road.confidence:.3f} rows={len(self.road.pixels)}'
+            self.get_logger().info(f'{decision.state.name} {detail}'.rstrip())
         self.draw_debug(wall, command)
 
     def publish_motion(self, command):

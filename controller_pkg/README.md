@@ -53,23 +53,35 @@ ros2 run controller_pkg my_controller --ros-args --params-file /path/to/team.yam
 
 - **Perception** uses HSV saturation and value to segment gray asphalt in the
   lower image at 480 pixels wide. Opening removes speckle and closing fills
-  small gaps. Connected components need foreground support. Each sampled row
+  small gaps. A vertical closing also joins pavement across thin transverse
+  markings. Connected components need foreground support. Each sampled row
   contributes the centre of a contiguous run. A single clipped edge can
   contribute a reduced-weight centre using the nominal pavement width. A
   fully clipped row can support continuity once visible edges establish a
-  fit.
+  fit. At close bends, farther edge samples can guide the robot if the same
+  pavement component fills the foreground.
 - **Geometry** projects row centres into the camera's local ground plane
   using the horizontal FOV and height. Near points estimate lateral bearing.
   A weighted quadratic fit estimates the preview tangent and curvature.
-  Coverage, distance span, and fit residual contribute to confidence.
-- **Control** blends the near bearing with the preview heading and runs PD
+  Short visible segments use a linear fit for heading. Coverage, distance
+  span, and fit residual contribute to confidence.
+- **Control** prioritizes near-field lateral centering. A local tangent
+  supplies most of the heading correction, with a smaller contribution from
+  the farther road heading. The controller runs PD
   steering. The derivative is filtered and updates on new image stamps.
-  Curvature feedforward adds turning in the direction of the previewed bend.
+  Curvature slows the approach. Full curvature feedforward is applied once
+  the local tangent confirms the turn.
   Curvature, steering demand and confidence scale forward speed within the
   configured limits. Normal commands are rate-limited in simulation time.
-- **Mission** starts in `READY`. Below the tracking confidence threshold,
-  `ROAD_LOST` commands zero before `RECOVER` pivots in the last reliable
-  steering direction. Reacquisition requires consecutive confident frames.
+- **Mission** starts in `READY`. A brief confidence dip with visible road
+  starts braking toward 0.065 m/s, using the last commanded steering for
+  up to 0.18 s. A sustained dip or a frame with no detectable road sends
+  zero in `ROAD_LOST`. For a sustained loss, `RECOVER` pivots first in the
+  last reliable steering direction, then the other way, within a fixed time
+  limit. The robot stops rotating while it confirms three consecutive
+  frames with at least five valid road rows. In `REJOIN_ROAD`, the robot
+  tracks at up to 0.065 m/s for 0.65 s. If the fit fails during the rejoin,
+  recovery resumes within the original deadline.
   A recovery timeout latches `FINISHED`, which sends zero and ends the run.
   Stale camera data or a stalled clock causes a zero command and
   `CAMERA_HOLD` during an active round. Fresh, confident frames can release
@@ -113,22 +125,30 @@ During a long pause, the steady-clock watchdog should publish zero. After
 resuming, the robot should wait for confident fresh frames. Stop the
 controller with Ctrl+C to exercise graceful shutdown.
 
-In the server-only smoke test with the official world and camera/velocity
-bridge, the controller followed the first paved bend and stopped after a
-recovery timeout near the crosswalk. A local scoring subscriber observed the
-start and stop messages. Treat crosswalks and subsequent paved sections as
-unvalidated during practice.
+In an earlier 25-second server-only test using the official world and
+camera/velocity bridge, the controller negotiated the first paved bend and crosswalk
+and stopped at the configured time limit. It cleared the first bend without
+recovery at the tuned confidence thresholds and reacquired the road after
+dropouts near the crosswalk. A local scoring subscriber observed the start
+and stop messages. The full course and obstacle avoidance remain unvalidated.
 
 ## Parameters to tune on live frames
 
 All startup defaults are in `navigation_config.py`. Use `-p group.name:=value`
 or a ROS parameter file and restart the node between changes.
+The default confidence thresholds are 0.50 to start, 0.30 to keep tracking,
+and 0.39 to start rejoining after recovery. The nominal speed ceiling is
+0.33 m/s. Confidence, curvature, and steering demand reduce the target
+speed below that ceiling.
+For repeated `ROAD_LOST` messages, compare the logged confidence and valid
+row count with the mask. If the mask omits pavement or the points jump across
+markings, tune the detector before changing steering gains.
 
 | Group | Parameters to check |
 | --- | --- |
-| Perception | `saturation_max`, `value_min`, `value_max`, `roi_top`, `sample_bottom`, `morphology_size`, `road_width_m`, and `fit_residual_m` under shadows, road-edge clipping, and turns. Recalibrate `camera_height_m` and `horizontal_fov_deg` if the camera changes. |
-| Motion | `kp`, `kd`, `heading_weight`, `derivative_tau`, and `curvature_feedforward` for oscillation and corner entry. Tune `max_speed`, `min_speed`, `max_yaw_rate`, acceleration/deceleration, and the curvature and steering slowdowns together. |
-| Mission | `tracking_confidence`, `acquire_confidence`, and `acquire_frames` against missed and false detections. Adjust `loss_delay`, `recovery_duration`, `motion.recovery_yaw_rate`, and the camera/clock watchdog timeouts with the measured simulator real-time factor. |
+| Perception | `saturation_max`, `value_min`, `value_max`, `roi_top`, `sample_bottom`, `morphology_size`, `marking_gap_size`, `road_width_m`, and `fit_residual_m` under shadows, road-edge clipping, and turns. Recalibrate `camera_height_m` and `horizontal_fov_deg` if the camera changes. |
+| Motion | `centering_weight`, `heading_weight`, `preview_weight`, `kp`, `kd`, and `curvature_feedforward` for corner entry and centering. Tune `max_speed`, `min_speed`, `max_yaw_rate`, acceleration/deceleration, and the curvature and steering slowdowns together. |
+| Mission | `tracking_confidence`, `acquire_confidence`, `reacquire_confidence`, and `acquire_frames` against missed and false detections. Adjust `loss_delay`, `recovery_first_sweep`, `recovery_duration`, `motion.recovery_yaw_rate`, and the camera/clock watchdog timeouts with the measured simulator real-time factor. |
 
 The geometry assumes level pavement and a level camera. Dark shadows,
 gray objects, road splits, occlusion, steep slopes, and sharp turns can

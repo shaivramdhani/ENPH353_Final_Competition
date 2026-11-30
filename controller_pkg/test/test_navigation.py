@@ -69,8 +69,41 @@ def test_motion_corner_and_rate_limits():
     assert controller.command == Motion()
 
 
-def step(mission, now, stamp=None, confidence=0.9, fresh=True, scorer=True, direction=-0.5):
-    sample = RoadEstimate(now if stamp is None else stamp, confidence)
+def test_near_center_wins_over_an_early_corner_preview():
+    controller = MotionController(MotionConfig())
+    # The robot is right of centre, and the road is about to bend right.
+    preview = RoadEstimate(1.0, 0.8, bearing=0.10, heading=-0.35, curvature=-1.0)
+    assert controller.follow(preview).yaw_rate > 0
+    # Once the nearby road turns right too, the controller follows the corner.
+    entry = replace(preview, stamp=2.0, bearing=0.0, near_heading=-0.40)
+    assert controller.follow(entry).yaw_rate < -0.25
+
+
+def test_transverse_marking_keeps_near_and_far_pavement_connected():
+    image = paved_image()
+    # Ten rows at the detector's working resolution.
+    image[246 * 3:256 * 3] = (255, 255, 255)
+    estimate, _, mask = RoadDetector(PerceptionConfig()).detect(image, 1.0)
+    assert estimate.confidence > MissionConfig().acquire_confidence
+    assert mask[250, 240] == 255
+    assert min(y for _, y in estimate.pixels) < 246
+    assert max(y for _, y in estimate.pixels) > 256
+
+
+def test_bend_with_pavement_filling_the_foreground():
+    image = np.full((320, 480, 3), (30, 125, 30), dtype=np.uint8)
+    pavement = np.array([(0, 319), (0, 238), (178, 211), (479, 211), (479, 319)])
+    cv2.fillConvexPoly(image, pavement, (85, 85, 85))
+    estimate, _, _ = RoadDetector(PerceptionConfig()).detect(image, 1.0)
+    assert estimate.confidence >= MissionConfig().tracking_confidence
+    assert estimate.bearing < 0
+    assert estimate.heading < -0.25
+    assert max(y for _, y in estimate.pixels) < 242
+
+
+def step(mission, now, stamp=None, confidence=0.9, fresh=True, scorer=True, direction=-0.5, rows=8):
+    pixels = tuple((100, 250 + row) for row in range(rows))
+    sample = RoadEstimate(now if stamp is None else stamp, confidence, pixels=pixels)
     return mission.update(now, sample, fresh, scorer, direction)
 
 
@@ -91,12 +124,12 @@ def test_stale_camera_and_recovery_have_safe_transitions():
     assert step(mission, 1.2, fresh=False).state is State.CAMERA_HOLD
     assert step(mission, 1.3).state is State.CAMERA_HOLD
     assert step(mission, 1.4).state is State.FOLLOW_ROAD
-    assert step(mission, 2.0, confidence=0).state is State.ROAD_LOST
-    assert step(mission, 2.3, confidence=0).state is State.RECOVER
-    assert mission.recovery_direction < 0
-    assert step(mission, 2.4, fresh=False).state is State.CAMERA_HOLD
-    assert step(mission, 4.3, fresh=False).score_event == -1
-    assert step(mission, 5.0).state is State.FINISHED
+    assert step(mission, 2.0, confidence=0, rows=0).state is State.ROAD_LOST
+    assert step(mission, 2.4, confidence=0, rows=0).search_direction < 0
+    assert step(mission, 3.8, confidence=0, rows=0).search_direction > 0
+    assert step(mission, 3.9, fresh=False).state is State.CAMERA_HOLD
+    assert step(mission, 6.9, fresh=False).score_event == -1
+    assert step(mission, 7.0).state is State.FINISHED
     assert mission.finish('shutdown').score_event is None
 
 
@@ -104,11 +137,33 @@ def test_reacquisition_and_full_round_sim_time_limit():
     mission = Mission(replace(MissionConfig(), acquire_frames=2))
     step(mission, 1.0)
     assert step(mission, 2.0).score_event == 0
-    step(mission, 3.0, confidence=0)
-    assert step(mission, 3.3).state is State.RECOVER
-    assert step(mission, 3.4).state is State.FOLLOW_ROAD
+    step(mission, 3.0, confidence=0, rows=0)
+    # A weaker but valid frame ends a brief dropout at the tracking threshold.
+    assert step(mission, 3.2, confidence=0.38).state is State.FOLLOW_ROAD
+    assert step(mission, 4.0, confidence=0, rows=0).state is State.ROAD_LOST
+    assert step(mission, 4.4, confidence=0, rows=0).state is State.RECOVER
+    assert step(mission, 4.5, confidence=0.44).state is State.REACQUIRE
+    assert step(mission, 4.6, stamp=4.5, confidence=0.44).state is State.REACQUIRE
+    assert step(mission, 4.7, confidence=0.44).state is State.REJOIN_ROAD
+    assert step(mission, 5.4, confidence=0.44).state is State.FOLLOW_ROAD
     assert step(mission, 241.99).state is State.FOLLOW_ROAD
     end = step(mission, 242.0)
     assert end.state is State.FINISHED
     assert end.score_event == -1
     assert end.reason == 'round duration reached'
+
+
+def test_weak_frames_and_failed_rejoin_do_not_restart_recovery():
+    mission = Mission(replace(MissionConfig(), acquire_frames=2))
+    step(mission, 1.0)
+    step(mission, 1.1)
+    assert step(mission, 2.0, confidence=0.285).cautious
+    assert step(mission, 2.08, confidence=0.375).state is State.FOLLOW_ROAD
+    assert step(mission, 2.5, confidence=0.24, rows=3).cautious
+    assert step(mission, 2.7, confidence=0.24, rows=3).state is State.ROAD_LOST
+    assert step(mission, 3.1, confidence=0.45, rows=3).state is State.RECOVER
+    assert step(mission, 3.2, confidence=0.45, rows=3).state is State.RECOVER
+    assert step(mission, 3.3, confidence=0.45, rows=5).state is State.REACQUIRE
+    assert step(mission, 3.4, confidence=0.45, rows=5).state is State.REJOIN_ROAD
+    assert step(mission, 3.9, confidence=0.24, rows=3).state is State.RECOVER
+    assert step(mission, 7.56, confidence=0.24, rows=3).score_event == -1

@@ -28,7 +28,9 @@ class MotionController:
         self.command = Motion()
 
     def steering_error(self, road):
-        return road.bearing + self.cfg.heading_weight * road.heading
+        cfg = self.cfg
+        heading = road.near_heading + cfg.preview_weight * (road.heading - road.near_heading)
+        return cfg.centering_weight * road.bearing + cfg.heading_weight * heading
 
     def follow(self, road):
         cfg = self.cfg
@@ -44,7 +46,11 @@ class MotionController:
         slowdown = (1 + cfg.steering_slowdown * max(abs(error), abs(feedback))
                     + cfg.curvature_slowdown * abs(road.curvature))
         speed = cfg.min_speed + (cfg.max_speed - cfg.min_speed) * road.confidence / slowdown
-        yaw = clamp(feedback + cfg.curvature_feedforward * speed * road.curvature,
+        # The preview can slow the approach, but only apply full feedforward
+        # once the near tangent confirms that the road has started turning.
+        turn_agreement = road.near_heading * math.copysign(1.0, road.curvature)
+        turn_weight = clamp(turn_agreement / 0.25, 0.40, 1.0)
+        yaw = clamp(feedback + cfg.curvature_feedforward * turn_weight * speed * road.curvature,
                     -cfg.max_yaw_rate, cfg.max_yaw_rate)
         return Motion(speed, yaw)
 
