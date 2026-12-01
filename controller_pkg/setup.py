@@ -10,6 +10,7 @@ setup(
         ('share/ament_index/resource_index/packages',
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
+        ('share/' + package_name + '/models', ['models/clue_cnn.pt']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -27,6 +28,7 @@ setup(
            'my_controller = controller_pkg.navigation_node:main',
            'road_follower = controller_pkg.navigation_node:main',
            'capture_frames = controller_pkg.capture_frames:main',
+           'pedestrian_test = controller_pkg.pedestrian_test:main',
         ],
     },
 )

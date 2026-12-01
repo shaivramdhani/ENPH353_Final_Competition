@@ -2,7 +2,6 @@
 from pathlib import Path
 import cv2
 import numpy as np
-import torch
 
 CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 CLUE_IDS = {'SIZE': 1, 'VICTIM': 2, 'CRIME': 3, 'TIME': 4,
@@ -267,11 +266,13 @@ def restore_spaces(text, boxes):
 
 class ClueReader:
     def __init__(self, model_path, texture_size=(600,400), min_width=100):
+        import torch
         self.model = torch.jit.load(str(model_path), map_location='cpu').eval()
         self.texture_size = tuple(texture_size)
         self.min_width = min_width
 
     def classify(self, glyphs):
+        import torch
         if not glyphs:
             return '', []
         x = torch.from_numpy(np.stack(glyphs)).float().unsqueeze(1)/255.0

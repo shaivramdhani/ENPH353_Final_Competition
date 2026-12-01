@@ -1,6 +1,7 @@
 """ROS adapter for the paved-road controller."""
 
 from dataclasses import fields
+from .banner_detector import detect_banner
 import math
 import os
 import signal
@@ -55,6 +56,37 @@ class NavigationNode(Node):
             Image, '/camera/image_raw', self.camera_callback,
             QoSProfile(depth=1, reliability=qos_profile_sensor_data.reliability),
         )
+                # Diagonal camera storage
+        self.left_frame = None
+        self.right_frame = None
+
+        # Diagonal camera subscribers
+        self.create_subscription(
+            Image,
+            '/camera/left/image_raw',
+            self.left_camera_callback,
+            QoSProfile(
+                depth=1,
+                reliability=qos_profile_sensor_data.reliability
+            )
+        )
+
+        self.create_subscription(
+            Image,
+            '/camera/right/image_raw',
+            self.right_camera_callback,
+            QoSProfile(
+                depth=1,
+                reliability=qos_profile_sensor_data.reliability
+            )
+        )
+
+        # Scan for clueboards at 5 Hz
+        self.create_timer(0.2, self.scan_clueboards)
+        self.clues = None
+        if self.declare_parameter('clue.enabled', False).value:
+            from .clue_integration import ClueIntegration
+            self.clues = ClueIntegration(self)
         self.road = None
         self.frame = None
         self.mask = None
@@ -123,6 +155,8 @@ class NavigationNode(Node):
             raise ValueError('The navigation controller requires use_sim_time')
 
     def camera_callback(self, message):
+        if self.clues is not None:
+            self.clues.receive('/camera/image_raw', message)
         stamp = message.header.stamp.sec + message.header.stamp.nanosec * 1e-9
         if stamp <= 0 or (self.road is not None and stamp <= self.road.stamp):
             return
@@ -136,12 +170,51 @@ class NavigationNode(Node):
             return
         self.frame_wall = received_at
 
+    def left_camera_callback(self, msg):
+        self.left_frame = self.bridge.imgmsg_to_cv2(
+            msg, desired_encoding='bgr8'
+    )
+
+
+    def right_camera_callback(self, msg):
+        self.right_frame = self.bridge.imgmsg_to_cv2(
+            msg, desired_encoding='bgr8'
+        )
+
+
+    def scan_clueboards(self):
+
+        cameras = {
+            'left': self.left_frame,
+            'right': self.right_frame
+        }
+
+        for name, frame in cameras.items():
+
+            if frame is None:
+                continue
+
+            banner, debug, mask = detect_banner(frame)
+
+            if banner is not None:
+                self.get_logger().info(
+                    f'{name}: Clueboard detected',
+                    throttle_duration_sec=1.0
+                )
+
+            if self.debug_hz:
+                cv2.imshow(f'{name} camera', debug)
+
+        if self.debug_hz:
+            cv2.waitKey(1)
+
     def control_tick(self):
         wall = time.monotonic()
         now = self.get_clock().now().nanoseconds * 1e-9
         dt = now - self.last_tick
         scorer_ready = self.score_pub is None or self.score_pub.get_subscription_count() > 0
         previous_state = self.mission.state
+        fresh = False
         if dt < 0:
             decision = self.mission.finish('simulation clock moved backwards')
         else:
@@ -176,6 +249,16 @@ class NavigationNode(Node):
         command = self.motion.limit(target, min(max(0.0, dt), 1 / self.cfg.control_hz))
         if decision.score_event == 0:
             self.publish_score(0)
+        if self.clues is not None:
+            active = (self.mission.started_at is not None
+                      and decision.state is not State.FINISHED
+                      and self.score_pub is not None and scorer_ready
+                      and fresh and dt >= 0)
+            can_hold = (active and decision.state is State.FOLLOW_ROAD
+                        and not decision.cautious)
+            if self.clues.update(now, active, can_hold, self.publish_score):
+                self.motion.reset()
+                command = Motion()
         self.publish_motion(command)
         if decision.score_event == -1:
             self.publish_score(-1)
@@ -195,9 +278,10 @@ class NavigationNode(Node):
         message.angular.z = command.yaw_rate
         self.velocity_pub.publish(message)
 
-    def publish_score(self, location):
+    def publish_score(self, location, value='NA'):
         if self.score_pub is not None:
-            self.score_pub.publish(String(data=f'{self.cfg.team_id},{self.cfg.password},{location},NA'))
+            value = value.replace(' ', '').upper()
+            self.score_pub.publish(String(data=f'{self.cfg.team_id},{self.cfg.password},{location},{value}'))
 
     def draw_debug(self, wall, command):
         if not self.debug_hz or self.frame is None or wall - self.last_debug_wall < 1 / self.debug_hz:
@@ -234,6 +318,8 @@ class NavigationNode(Node):
         self.velocity_pub.wait_for_all_acked(timeout=Duration(seconds=0.25))
         if self.score_pub is not None:
             self.score_pub.wait_for_all_acked(timeout=Duration(seconds=0.25))
+        if self.clues is not None:
+            self.clues.close()
 
 
 def main(args=None):
