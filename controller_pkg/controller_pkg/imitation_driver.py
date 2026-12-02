@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ENPH353 imitation learning driver with pedestrian avoidance."""
+"""ENPH353 V4 imitation learning driver with pedestrian avoidance and clue scoring."""
 
 import json
 import time
@@ -11,11 +11,15 @@ import torch
 import rclpy
 
 from rclpy.node import Node
+from rclpy.clock import Clock, ClockType
+from rclpy.duration import Duration
+from rclpy.parameter import Parameter
 from rclpy.qos import qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import Image
 from geometry_msgs.msg import Twist
 from cv_bridge import CvBridge
+from std_msgs.msg import String
 
 from controller_pkg.pedestrian_detector import (
     detect_pedestrian,
@@ -27,18 +31,22 @@ from controller_pkg.pedestrian_controller import (
 )
 
 
+
 class ImitationDriver(Node):
 
     def __init__(self):
 
-        super().__init__('imitation_driver')
+        super().__init__(
+            'imitation_driver',
+            parameter_overrides=[Parameter('use_sim_time', value=True)]
+        )
 
         # ==========================================
         # PARAMETERS
         # ==========================================
 
         self.declare_parameter(
-            'model_dir', str(Path.home() / 'driving_export')
+            'model_dir', str(Path.home() / 'driving_export_v4')
         )
 
         self.declare_parameter('speed_scale', 0.6)
@@ -53,6 +61,20 @@ class ImitationDriver(Node):
         ).value
 
         self.debug = self.get_parameter('debug').value
+
+        self.declare_parameter('mission.team_id', 'YOUR_TEAM')
+        self.declare_parameter('mission.password', 'YOUR_PASSWORD')
+        self.declare_parameter('mission.scoring_enabled', False)
+        self.team_id = self.get_parameter('mission.team_id').value
+        self.password = self.get_parameter('mission.password').value
+        self.scoring_enabled = self.get_parameter('mission.scoring_enabled').value
+        self.clue_enabled = self.declare_parameter('clue.enabled', False).value
+
+        if self.scoring_enabled and (
+            not self.team_id.strip() or not self.password.strip()
+            or any(c in self.team_id + self.password for c in ',\r\n')
+        ):
+            raise ValueError('Invalid competition credentials')
 
         # ==========================================
         # PEDESTRIAN CONTROLLER
@@ -73,12 +95,14 @@ class ImitationDriver(Node):
 
         root = Path(
             self.get_parameter('model_dir').value
-        ).expanduser()
+        ).expanduser().resolve()
 
         self.cfg = json.loads(
             (root / 'metadata.json').read_text()
         )
 
+        # Limit OpenCV worker threads as well as PyTorch to reduce CPU contention.
+        cv2.setNumThreads(1)
         torch.set_num_threads(1)
 
         self.model = torch.jit.load(
@@ -94,7 +118,7 @@ class ImitationDriver(Node):
             self.get_parameter('test_seconds').value
         )
 
-        if not 0 < self.scale <= 1 or self.duration <= 0:
+        if not 0 < self.scale <= 1 or not np.isfinite(self.duration) or self.duration <= 0:
             raise ValueError(
                 'speed_scale must be in (0, 1] and '
                 'test_seconds must be positive'
@@ -132,6 +156,12 @@ class ImitationDriver(Node):
         self.last_log = 0.0
 
         self.previous_state = "DRIVING"
+        self.last_sim_time = None
+        self.last_clock_wall = None
+        self.score_started = False
+        self.score_finished = False
+        self.clues = None
+        self.clues_paused_for_crossing = False
 
         # ==========================================
         # ROS PUBLISHERS AND SUBSCRIBERS
@@ -148,16 +178,33 @@ class ImitationDriver(Node):
             qos_profile_sensor_data
         )
 
+        self.score_pub = (
+            self.create_publisher(String, '/score_tracker', 10)
+            if self.scoring_enabled else None
+        )
+
+        if self.clue_enabled:
+            from controller_pkg.clue_integration import ClueIntegration
+            self.clues = ClueIntegration(self)
+            if self.score_pub is None:
+                self.get_logger().warning(
+                    'Clue dry run: recognized values are logged, not published.'
+                )
+
+        # Keep the watchdog running even when Gazebo simulation time pauses.
         self.timer = self.create_timer(
-            0.1, self.control_loop
+            0.1, self.control_loop,
+            clock=Clock(clock_type=ClockType.STEADY_TIME)
         )
 
         self.get_logger().info(
-            f'Model loaded. Driving speed: {self.speed:.2f} m/s'
+            f'Model loaded: {root / "driving_model.pt"} | '
+            f'Driving speed: {self.speed:.2f} m/s'
         )
-
+        self.get_logger().info(f'Model metadata: {root / "metadata.json"}')
         self.get_logger().info(
-            'Pedestrian avoidance enabled. Ctrl+C to stop.'
+            f'Pedestrian avoidance: {self.pedestrian_enabled} | '
+            f'Clues: {self.clue_enabled} | Scoring: {self.scoring_enabled}'
         )
 
 
@@ -166,6 +213,9 @@ class ImitationDriver(Node):
     # ==========================================
 
     def camera_callback(self, msg):
+
+        if self.clues is not None:
+            self.clues.receive('/camera/image_raw', msg)
 
         try:
 
@@ -198,6 +248,57 @@ class ImitationDriver(Node):
 
         self.pub.publish(Twist())
 
+    def publish_score(self, location, value='NA'):
+        value = value.replace(' ', '').upper()
+        if self.score_pub is not None:
+            self.score_pub.publish(String(
+                data=f'{self.team_id},{self.password},{location},{value}'
+            ))
+        elif 1 <= location <= 8:
+            self.get_logger().info(f'Dry run clue {location}: {value}')
+
+    def finish_scoring(self):
+        if self.score_started and not self.score_finished:
+            self.publish_score(-1)
+            self.score_finished = True
+
+    def suspend_clues(self, sim_now):
+        if self.clues is not None:
+            self.clues.update(sim_now, False, False, self.publish_score)
+
+    def safety_stop(self, sim_now):
+        self.stop()
+        self.suspend_clues(sim_now)
+        wall = time.monotonic()
+        frame_age = wall - self.received if self.received is not None else float('inf')
+        clock_age = wall - self.last_clock_wall if self.last_clock_wall is not None else float('inf')
+        sim_age = sim_now - self.frame_timestamp if self.frame_timestamp is not None else float('inf')
+        self.get_logger().warning(
+            f'Safety stop: state={self.pedestrian_controller.state} | '
+            f'camera wall age={frame_age:.3f}s | clock wall age={clock_age:.3f}s | '
+            f'camera sim age={sim_age:.3f}s', throttle_duration_sec=1.0)
+        if self.pedestrian_controller.state == "CROSSING":
+            self.pedestrian_controller.state = "BLOCKED"
+            self.get_logger().warning('CROSSING -> BLOCKED: camera/clock freshness watchdog')
+
+    def finish(self, sim_now):
+        self.finished = True
+        self.stop()
+        self.suspend_clues(sim_now)
+        self.finish_scoring()
+
+    def camera_fresh(self, sim_now, wall_now):
+        return (
+            self.frame is not None
+            and self.received is not None
+            and self.frame_timestamp is not None
+            and sim_now > 0
+            and self.last_clock_wall is not None
+            and wall_now - self.last_clock_wall <= 0.5
+            and wall_now - self.received <= 0.5
+            and -0.10 <= sim_now - self.frame_timestamp <= 0.5
+        )
+
 
     # ==========================================
     # MAIN CONTROL LOOP
@@ -206,61 +307,54 @@ class ImitationDriver(Node):
     def control_loop(self):
 
         now = time.monotonic()
+        sim_now = self.get_clock().now().nanoseconds * 1e-9
 
-        # Stop if test has finished
         if self.finished:
-
             self.stop()
             return
 
-        # Check test duration
-        if (
-            self.started is not None
-            and now - self.started >= self.duration
-        ):
+        # Stop on a Gazebo reset; do not carry votes across runs.
+        if self.last_sim_time is not None and sim_now < self.last_sim_time:
+            self.finish(sim_now)
+            self.get_logger().warning('Simulation clock reset. Stopping.')
+            return
 
-            self.finished = True
+        if self.last_sim_time is None or sim_now > self.last_sim_time:
+            self.last_clock_wall = now
+        self.last_sim_time = sim_now
+
+        # Competition duration uses simulation time, not computer time.
+        if self.started is not None and sim_now - self.started >= self.duration:
+            self.finish(sim_now)
+            self.get_logger().info('Test complete. Ctrl+C to exit.')
+            return
+
+        if not self.camera_fresh(sim_now, now):
+            self.safety_stop(sim_now)
+            return
+
+        # Wait for the scorer before driving a scored run.
+        scorer_ready = (
+            self.score_pub is None
+            or self.score_pub.get_subscription_count() > 0
+        )
+        if self.started is None and not scorer_ready:
             self.stop()
-
-            self.get_logger().info(
-                'Test complete. Ctrl+C to exit.'
-            )
-
+            self.suspend_clues(sim_now)
             return
 
-        # Check camera freshness
-        if (
-            self.frame is None
-            or self.received is None
-            or self.frame_timestamp is None
-            or now - self.received > 0.5
-        ):
-
-            if self.pedestrian_controller.state == "CROSSING":
-
-                self.pedestrian_controller.state = "BLOCKED"
-
-            self.stop()
-            return
-
-        # Ignore duplicate camera frames
-        if self.frame_timestamp == self.last_processed_timestamp:
-
-            return
-
-        # Stop if simulation clock resets
         if (
             self.last_processed_timestamp is not None
             and self.frame_timestamp < self.last_processed_timestamp
         ):
+            self.finish(sim_now)
+            self.get_logger().warning('Camera timestamp reset. Stopping.')
+            return
 
-            self.finished = True
-            self.stop()
-
-            self.get_logger().warning(
-                'Simulation clock reset. Stopping.'
-            )
-
+        # The pedestrian tracker and driving CNN use distinct camera frames.
+        if self.frame_timestamp == self.last_processed_timestamp:
+            if not scorer_ready:
+                self.suspend_clues(sim_now)
             return
 
         self.last_processed_timestamp = self.frame_timestamp
@@ -315,6 +409,7 @@ class ImitationDriver(Node):
             # ==========================================
 
             state = "DRIVING"
+            crossing_y = None
 
             if self.pedestrian_enabled:
 
@@ -326,6 +421,7 @@ class ImitationDriver(Node):
                     self.frame
                 )
 
+                state_before = self.pedestrian_controller.state
                 v, omega = self.pedestrian_controller.update(
                     pedestrian,
                     crossing_y,
@@ -335,17 +431,19 @@ class ImitationDriver(Node):
                 )
 
                 state = self.pedestrian_controller.state
+                if state == "BLOCKED" and state_before == "CROSSING":
+                    pedestrian_x = pedestrian.get('x') if pedestrian is not None else None
+                    elapsed = self.frame_timestamp - self.pedestrian_controller.cross_started
+                    self.get_logger().warning(
+                        f'CROSSING -> BLOCKED: pedestrian controller | '
+                        f'pedestrian_x={pedestrian_x} | crossing_y={crossing_y} | '
+                        f'elapsed={elapsed:.3f}s')
 
 
 
             # Check freshness again after processing
-            if time.monotonic() - self.received > 0.5:
-
-                if state == "CROSSING":
-
-                    self.pedestrian_controller.state = "BLOCKED"
-
-                self.stop()
+            if not self.camera_fresh(sim_now, time.monotonic()):
+                self.safety_stop(sim_now)
                 return
 
             if not np.isfinite([v, omega]).all():
@@ -357,8 +455,54 @@ class ImitationDriver(Node):
             # ==========================================
 
             if self.started is None:
+                if self.score_pub is not None:
+                    # Recheck discovery before sending the start message.
+                    if self.score_pub.get_subscription_count() == 0:
+                        self.stop()
+                        return
+                    self.publish_score(0)
+                    self.score_started = True
+                self.started = sim_now
 
-                self.started = time.monotonic()
+            # Suspend new OCR work during pedestrian maneuvers, not merely
+            # the OCR motion override. Also suspend as soon as the approach
+            # threshold is seen, before the crossing detector's frame debounce.
+            if self.clues is not None:
+                crossing_visible = (
+                    self.pedestrian_enabled and state == "DRIVING"
+                    and crossing_y is not None
+                    and crossing_y >= self.pedestrian_controller.slow_threshold
+                )
+                crossing_busy = state in (
+                "APPROACHING",
+                "WAITING",
+                "CROSSING",
+                "BLOCKED"
+                )
+                if crossing_busy != self.clues_paused_for_crossing:
+                    self.clues_paused_for_crossing = crossing_busy
+                    self.get_logger().info(
+                        f'OCR {"suspended" if crossing_busy else "resumed"} | pedestrian={state}')
+                active = (
+                    not crossing_busy
+                    and not self.finished
+                    and not self.score_finished
+                    and (self.score_pub is None or (
+                        self.score_started
+                        and self.score_pub.get_subscription_count() > 0
+                    ))
+                )
+                can_hold = active and v > 0
+                if self.clues.update(
+                    sim_now, active, can_hold, self.publish_score
+                ) and can_hold:
+                    v = 0.0
+                    omega = 0.0
+
+            # Do not publish an old command after a slow inference/OCR poll.
+            if not self.camera_fresh(sim_now, time.monotonic()):
+                self.safety_stop(sim_now)
+                return
 
             cmd = Twist()
 
@@ -408,8 +552,7 @@ class ImitationDriver(Node):
 
         except Exception as exc:
 
-            self.finished = True
-            self.stop()
+            self.finish(sim_now)
 
             self.get_logger().error(
                 f'Controller failed; stopping: {exc}'
@@ -556,7 +699,17 @@ def main():
                     node.stop()
                     time.sleep(0.05)
 
-            node.destroy_node()
+                node.finish_scoring()
+                if node.score_pub is not None:
+                    node.score_pub.wait_for_all_acked(
+                        timeout=Duration(seconds=0.25)
+                    )
+
+            try:
+                if node.clues is not None:
+                    node.clues.close()
+            finally:
+                node.destroy_node()
 
         cv2.destroyAllWindows()
 

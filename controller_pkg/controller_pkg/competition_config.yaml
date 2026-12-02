@@ -1,0 +1,50 @@
+imitation_driver:
+  ros__parameters:
+
+    # Imitation learning
+    model_dir: "/home/fizzer/driving_export_v4"
+    speed_scale: 0.6
+    test_seconds: 240.0
+    debug: false
+
+    # Pedestrian avoidance
+    pedestrian_enabled: true
+    cross_duration: 1.8
+
+    # Clue recognition
+    clue:
+      enabled: true
+
+      camera_topics:
+        - "/camera/image_raw"
+        - "/camera/left/image_raw"
+        - "/camera/right/image_raw"
+
+      # Board geometry
+      min_width_fraction: 0.14
+      min_height_fraction: 0.10
+      min_area_fraction: 0.015
+      close_width_fraction: 0.22
+      close_height_fraction: 0.14
+      min_edge_margin: 0.005
+      min_symmetry: 0.45
+
+      # Recognition and voting
+      min_confidence: 0.80
+      votes_required: 3
+      close_votes: 1
+      min_agreement: 0.70
+      min_close_seconds: 0.3
+      near_peak_fraction: 0.35
+
+      # Timing and stopping
+      scan_hz: 3.0
+      stop_enabled: true
+      hold_seconds: 2.0
+      diagnostics: true
+
+    # Competition scoring
+    mission:
+      scoring_enabled: false
+      team_id: "YOUR_TEAM"
+      password: "YOUR_PASSWORD"
