@@ -11,6 +11,7 @@ setup(
             ['resource/' + package_name]),
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/models', ['models/clue_cnn.pt']),
+        ('share/' + package_name + '/config', ['controller_pkg/competition_config.yaml']),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -29,6 +30,7 @@ setup(
            'road_follower = controller_pkg.navigation_node:main',
            'capture_frames = controller_pkg.capture_frames:main',
            'pedestrian_test = controller_pkg.pedestrian_test:main',
+           'imititation_driver = controller_pkg.imitation_driver:main',
         ],
     },
 )

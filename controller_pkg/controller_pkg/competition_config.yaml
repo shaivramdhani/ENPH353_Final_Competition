@@ -2,10 +2,10 @@ imitation_driver:
   ros__parameters:
 
     # Imitation learning
-    model_dir: "/home/fizzer/driving_export_v4"
+    model_dir: "/home/fizzer/driving_export_v5"
     speed_scale: 0.6
     test_seconds: 240.0
-    debug: false
+    debug: true
 
     # Pedestrian avoidance
     pedestrian_enabled: true
@@ -45,6 +45,6 @@ imitation_driver:
 
     # Competition scoring
     mission:
-      scoring_enabled: false
-      team_id: "YOUR_TEAM"
-      password: "YOUR_PASSWORD"
+      scoring_enabled: true
+      team_id: "Goat123"
+      password: "321Goat"

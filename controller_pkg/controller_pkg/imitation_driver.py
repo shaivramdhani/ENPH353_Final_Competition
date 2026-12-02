@@ -30,6 +30,9 @@ from controller_pkg.pedestrian_controller import (
     PedestrianController
 )
 
+from controller_pkg.truck_detector import TruckDetector
+from controller_pkg.truck_controller import TruckController
+
 
 
 class ImitationDriver(Node):
@@ -88,6 +91,24 @@ class ImitationDriver(Node):
                 self.get_parameter('cross_duration').value
             )
         )
+
+        # ==========================================
+        # TRUCK CONTROLLER
+        # ==========================================
+
+        self.truck_enabled = self.declare_parameter(
+            'truck_enabled', True
+        ).value
+
+        self.truck_detector = TruckDetector()
+
+        self.truck_controller = TruckController(
+            approach_time=16.5,
+            roundabout_drive_time=0.0
+        )
+
+        self.last_commanded_v = 0.0
+        self.truck_wait_started = None
 
         # ==========================================
         # LOAD IMITATION LEARNING MODEL
@@ -247,6 +268,7 @@ class ImitationDriver(Node):
     def stop(self):
 
         self.pub.publish(Twist())
+        self.last_commanded_v = 0.0
 
     def publish_score(self, location, value='NA'):
         value = value.replace(' ', '').upper()
@@ -439,7 +461,76 @@ class ImitationDriver(Node):
                         f'pedestrian_x={pedestrian_x} | crossing_y={crossing_y} | '
                         f'elapsed={elapsed:.3f}s')
 
+            # ==========================================
+            # TRUCK AVOIDANCE
+            # ==========================================
 
+            if self.truck_enabled:
+
+                previous_truck_state = self.truck_controller.state
+
+                # Start approach timer once pedestrian crossing is complete
+                if state == "COMPLETE":
+                    self.truck_controller.pedestrian_completed(sim_now)
+
+                # Update truck state machine
+                wait_for_truck = self.truck_controller.update(
+                    sim_now,
+                    self.last_commanded_v,
+                    self.speed
+                )
+
+                if wait_for_truck:
+
+                    # Override imitation learning commands
+                    v = 0.0
+                    omega = 0.0
+
+                    if self.truck_wait_started is None:
+                        self.truck_wait_started = sim_now
+
+                    # Allow robot to settle before tracking movement
+                    if self.frame_timestamp - self.truck_wait_started >= 0.25:
+
+                        truck = self.truck_detector.detect(self.frame)
+
+                        self.truck_controller.observe(
+                            sim_now,
+                            truck
+                        )
+
+                        if truck is not None:
+                            self.get_logger().info(
+                                f'Truck detected | '
+                                f'x={truck.x:.3f} | '
+                                f'area={truck.area:.4f}'
+                            )
+
+                        # Debug camera display
+                        if self.debug:
+
+                            truck_debug = self.frame.copy()
+
+                            if truck is not None:
+                                x, y, w, h = truck.bbox
+
+                                cv2.rectangle(
+                                    truck_debug,
+                                    (x, y),
+                                    (x + w, y + h),
+                                    (0, 255, 0),
+                                    3
+                                )
+
+                            cv2.imshow("Truck Detection", truck_debug)
+
+                # Log state transitions
+                if self.truck_controller.state != previous_truck_state:
+
+                    self.get_logger().info(
+                        f'TRUCK: {previous_truck_state} --> '
+                        f'{self.truck_controller.state}'
+                    )
 
             # Check freshness again after processing
             if not self.camera_fresh(sim_now, time.monotonic()):
@@ -510,6 +601,7 @@ class ImitationDriver(Node):
             cmd.angular.z = float(omega)
 
             self.pub.publish(cmd)
+            self.last_commanded_v = float(v)
 
             # ==========================================
             # LOG STATE TRANSITIONS
