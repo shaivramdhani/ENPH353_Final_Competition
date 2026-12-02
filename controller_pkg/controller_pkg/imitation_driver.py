@@ -33,6 +33,8 @@ from controller_pkg.pedestrian_controller import (
 from controller_pkg.truck_detector import TruckDetector
 from controller_pkg.truck_controller import TruckController
 
+from controller_pkg.roundabout_entry import RoundaboutEntry
+
 
 
 class ImitationDriver(Node):
@@ -49,15 +51,15 @@ class ImitationDriver(Node):
         # ==========================================
 
         self.declare_parameter(
-            'model_dir', str(Path.home() / 'driving_export_v4')
+            'model_dir', str(Path.home() / 'driving_export_v6')
         )
 
         self.declare_parameter('speed_scale', 0.6)
-        self.declare_parameter('test_seconds', 90.0)
+        self.declare_parameter('test_seconds', 240.0)
         self.declare_parameter('cross_speed', 0.35)
-        self.declare_parameter('cross_duration', 1.2)
+        self.declare_parameter('cross_duration', 1.8)
         self.declare_parameter('debug', True)
-        self.declare_parameter('pedestrian_enabled', True)
+        self.declare_parameter('pedestrian_enabled', False)
 
         self.pedestrian_enabled = self.get_parameter(
             'pedestrian_enabled'
@@ -103,12 +105,16 @@ class ImitationDriver(Node):
         self.truck_detector = TruckDetector()
 
         self.truck_controller = TruckController(
-            approach_time=16.5,
+            approach_time=17.0,
             roundabout_drive_time=0.0
         )
 
         self.last_commanded_v = 0.0
         self.truck_wait_started = None
+
+        self.truck_pre_turn_rate = 0.5       # rad/s
+        self.truck_pre_turn_duration = 0.5   # seconds
+        self.truck_settle_time = 0.25         # seconds
 
         # ==========================================
         # LOAD IMITATION LEARNING MODEL
@@ -269,6 +275,7 @@ class ImitationDriver(Node):
 
         self.pub.publish(Twist())
         self.last_commanded_v = 0.0
+        self.last_commanded_omega = 0.0
 
     def publish_score(self, location, value='NA'):
         value = value.replace(' ', '').upper()
@@ -482,15 +489,24 @@ class ImitationDriver(Node):
 
                 if wait_for_truck:
 
-                    # Override imitation learning commands
                     v = 0.0
                     omega = 0.0
 
                     if self.truck_wait_started is None:
                         self.truck_wait_started = sim_now
 
-                    # Allow robot to settle before tracking movement
-                    if self.frame_timestamp - self.truck_wait_started >= 0.25:
+                    elapsed = sim_now - self.truck_wait_started
+
+                    # Rotate slightly left
+                    if elapsed < self.truck_pre_turn_duration:
+
+                        v = 0.0
+                        omega = self.truck_pre_turn_rate
+
+                    # Remain stationary and detect truck
+                    elif self.frame_timestamp - self.truck_wait_started >= (
+                        self.truck_pre_turn_duration + self.truck_settle_time
+                    ):
 
                         truck = self.truck_detector.detect(self.frame)
 
@@ -523,6 +539,60 @@ class ImitationDriver(Node):
                                 )
 
                             cv2.imshow("Truck Detection", truck_debug)
+
+                        # ==========================================
+                        # COMPUTER VISION ROUNDABOUT ENTRY
+                        # ==========================================
+
+                        if (
+                            self.truck_controller.state == "CV_ENTER_ROUNDABOUT"
+                            and not wait_for_truck
+                        ):
+
+                            previous_entry_phase = self.roundabout_entry.phase
+
+                            v, omega, entry_complete = self.roundabout_entry.update(
+                                self.frame,
+                                self.frame_timestamp,
+                                sim_now,
+                                self.last_commanded_v,
+                                self.last_commanded_omega
+                            )
+
+                            if self.roundabout_entry.phase != previous_entry_phase:
+
+                                self.get_logger().info(
+                                    f'ENTRY: {previous_entry_phase} --> '
+                                    f'{self.roundabout_entry.phase}'
+                                )
+
+                                if self.roundabout_entry.phase == "FAILED":
+                                    self.get_logger().error(
+                                        self.roundabout_entry.reason
+                                    )
+
+                            if self.debug:
+
+                                if self.roundabout_entry.debug_frame is not None:
+
+                                    cv2.imshow(
+                                        "Roundabout Road Following",
+                                        self.roundabout_entry.debug_frame
+                                    )
+
+                                    cv2.imshow(
+                                        "Roundabout Road Mask",
+                                        self.roundabout_entry.mask
+                                    )
+
+                            if entry_complete:
+
+                                self.truck_controller.entry_completed(sim_now)
+
+                                self.get_logger().info(
+                                    'Roundabout entry complete. '
+                                    'Returning to imitation learning.'
+                                )
 
                 # Log state transitions
                 if self.truck_controller.state != previous_truck_state:
@@ -602,6 +672,7 @@ class ImitationDriver(Node):
 
             self.pub.publish(cmd)
             self.last_commanded_v = float(v)
+            self.last_commanded_omega = float(omega)
 
             # ==========================================
             # LOG STATE TRANSITIONS

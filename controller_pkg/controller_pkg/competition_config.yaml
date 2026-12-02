@@ -2,7 +2,7 @@ imitation_driver:
   ros__parameters:
 
     # Imitation learning
-    model_dir: "/home/fizzer/driving_export_v5"
+    model_dir: "/home/fizzer/driving_export_v6"
     speed_scale: 0.6
     test_seconds: 240.0
     debug: true

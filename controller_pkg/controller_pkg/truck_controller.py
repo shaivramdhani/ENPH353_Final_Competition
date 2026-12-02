@@ -32,7 +32,7 @@ class TruckController:
     @property
     def suppress_ocr_hold(self):
         return self.state in ('WAIT_FOR_TRUCK', 'TRACK_PASSING_TRUCK',
-                              'ENTER_ROUNDABOUT')
+                              'CV_ENTER_ROUNDABOUT', 'ENTER_ROUNDABOUT')
 
     def _reset_tracking(self):
         self.history.clear()
@@ -74,7 +74,7 @@ class TruckController:
                 if self.clear_since is None:
                     self.clear_since = now
                 elif now-self.clear_since >= self.clear_time:
-                    self.state = 'ENTER_ROUNDABOUT'
+                    self.state = 'CV_ENTER_ROUNDABOUT'
                     self.elapsed = 0.0
                     self.last_update = now
             else:
@@ -94,3 +94,10 @@ class TruckController:
                 return
         if self.state == 'TRACK_PASSING_TRUCK' and x <= self.left_exit:
             self.reached_left = True
+
+    def entry_completed(self, now):
+        """Hand control back to imitation only after visual alignment."""
+        if self.state == 'CV_ENTER_ROUNDABOUT':
+            self.state = 'ENTER_ROUNDABOUT'
+            self.elapsed = 0.0
+            self.last_update = now
